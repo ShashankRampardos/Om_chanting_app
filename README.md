@@ -6,7 +6,7 @@
 ![Dart](https://img.shields.io/badge/Dart-3.x-0175C2?logo=dart&logoColor=white)
 ![State Management](https://img.shields.io/badge/State-Riverpod-00A8E8)
 ![Audio DSP](https://img.shields.io/badge/DSP-C%2B%2B%20YIN%20FFI-FFB01C)
-![Platforms](https://img.shields.io/badge/Platforms-Android%20%7C%20iOS%20%7C%20Web-161B22)
+![Platforms](https://img.shields.io/badge/Platforms-Android%20%7C%20iOS%20%7C%20Web%20%7C%20Windows%20%7C%20Linux-161B22)
 
 A cross-platform, offline-first meditation and Om chanting companion engineered with native real-time acoustic pitch detection, consistency heatmaps, curated ambient soundscapes, and idempotent cloud synchronization.
 
