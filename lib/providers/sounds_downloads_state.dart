@@ -1,101 +1,150 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:om/models/sound.dart';
-import 'package:path_provider/path_provider.dart';
 
 class SoundsDownloadsState extends StateNotifier<Map<int, bool>> {
   SoundsDownloadsState() : super({});
-  final String _apiKey = 'pWSR0sapWqgLcZcAkTj1OdCmFjlwdBjJOXMn5c2O';
 
-  void initSounds(List<Sound> sounds) {
+  final Map<int, http.Client> _activeClients = {};
+  final Set<int> _cancelledIds = {};
+
+  /// Registers fetched sounds and marks any already-saved files on disk as downloaded
+  Future<void> initSounds(List<Sound> sounds) async {
     final currentMap = {...state};
     for (final sound in sounds) {
-      currentMap[sound.id] = currentMap[sound.id] ?? false;
+      if (currentMap[sound.id] == true) continue;
+
+      if (sound.localPreviewPath.isNotEmpty &&
+          await File(sound.localPreviewPath).exists()) {
+        currentMap[sound.id] = true;
+      } else {
+        currentMap[sound.id] = false;
+      }
     }
     state = currentMap;
   }
 
-  String _sanitizeFileName(String name) {
-    return name.replaceAll(RegExp(r'[^\w\s-]'), '').replaceAll(' ', '_');
+  /// Aborts an ongoing download and cleans up partial file data
+  void cancelDownload(int soundId) {
+    _cancelledIds.add(soundId);
+    _activeClients[soundId]?.close();
+    _activeClients.remove(soundId);
   }
 
-  Future<http.Response?> _retryDownload(String url) async {
-    for (int i = 0; i < 3; i++) {
-      try {
-        final res = await http
-            .get(Uri.parse(url), headers: {'Authorization': 'Token $_apiKey'})
-            .timeout(Duration(seconds: 10));
-        if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
-          return res;
-        } //try again in next iteration
-      } on TimeoutException {
-        //wati for one second
-        await Future.delayed(Duration(seconds: 1));
-      } catch (e) {
-        throw Exception("Unexpected error: $e");
-      }
-    }
-    return null;
-  }
+  /// Streams audio directly to disk so tracks don't hit whole-file timeouts
+  Future<bool> _streamUrlToFile(
+    int soundId,
+    String url,
+    File targetFile,
+  ) async {
+    final client = http.Client();
+    _activeClients[soundId] = client;
+    IOSink? sink;
 
-  Future<void> _downloadPreview(Sound s, String previewPath) async {
-    // Download preview
-    http.Response? previewRes;
     try {
-      previewRes = await http
-          .get(
-            Uri.parse(s.previewUrl),
-            headers: {'Authorization': 'Token $_apiKey'},
-          )
-          .timeout(Duration(seconds: 10));
+      final request = http.Request('GET', Uri.parse(url))
+        ..headers['User-Agent'] = 'OmMeditationApp/1.0'
+        ..headers['Accept'] = 'audio/mpeg, audio/*;q=0.9, */*;q=0.8';
 
-      print('${previewRes.statusCode} ${s.previewUrl}');
-    } on TimeoutException {
-      try {
-        final res = await _retryDownload(s.previewUrl);
-        if (res != null) {
-          //null ha tho ignore do nothing
-          previewRes = res;
+      final streamedResponse = await client
+          .send(request)
+          .timeout(const Duration(seconds: 15));
+
+      if (streamedResponse.statusCode != 200) {
+        debugPrint(
+          'CDN returned status ${streamedResponse.statusCode} for $url',
+        );
+        return false;
+      }
+
+      sink = targetFile.openWrite();
+      int bytesReceived = 0;
+
+      await for (final chunk in streamedResponse.stream.timeout(
+        const Duration(seconds: 15),
+      )) {
+        if (_cancelledIds.contains(soundId)) {
+          throw Exception('Download cancelled by user');
         }
-      } catch (e, st) {
-        print('Error during retry: $e');
-        print('stackTrace: $st');
+        sink.add(chunk);
+        bytesReceived += chunk.length;
       }
-    }
 
-    try {
-      if (previewRes != null && previewRes.statusCode == 200) {
-        final file = File(previewPath);
-        await file.writeAsBytes(previewRes.bodyBytes);
-        state = {...state, s.id: true};
-        print('downloaded to path: $previewPath');
+      await sink.flush();
+      await sink.close();
+      sink = null;
+
+      if (bytesReceived == 0 || _cancelledIds.contains(soundId)) {
+        if (await targetFile.exists()) await targetFile.delete();
+        return false;
       }
-    } catch (e, st) {
-      print('error during preview download $e');
-      print('stackTrace: $st');
+
+      debugPrint(
+        'Downloaded ${(bytesReceived / 1024).toStringAsFixed(1)} KB -> ${targetFile.path}',
+      );
+      return true;
+    } catch (e) {
+      debugPrint('Stream download stopped ($url): $e');
+      if (sink != null) {
+        await sink.close();
+      }
+      if (await targetFile.exists()) {
+        await targetFile.delete();
+      }
+      return false;
+    } finally {
+      _activeClients.remove(soundId);
+      client.close();
     }
   }
 
   Future<void> downloadSound(Sound s) async {
-    try {
-      final dir = await getApplicationDocumentsDirectory();
-      final String safeName = _sanitizeFileName(s.name);
-      final previewPath =
-          '${dir.path}/$safeName.mp3'; //do i need to write .mp3 to store the file after the file name
-      //final fullPath = '${dir.path}/${safeName}_full.mp3';
-
-      //download preview sound first
-      await _downloadPreview(s, previewPath);
-      // Download full, this one is tough and code bulkey
-      // await _downloadFull(s, fullPath);
-      //print('Download complete to: $dir');
-    } catch (e, st) {
-      print('error during Download: $e');
-      print('stackTrace: $st');
+    if (s.localPreviewPath.isEmpty) {
+      throw Exception('Local preview path is empty for sound ${s.id}');
     }
+
+    _cancelledIds.remove(s.id);
+    final file = File(s.localPreviewPath);
+    final lqUrl = s.previewUrl.replaceFirst('-hq.mp3', '-lq.mp3');
+
+    for (int attempt = 1; attempt <= 3; attempt++) {
+      if (_cancelledIds.contains(s.id)) {
+        _cancelledIds.remove(s.id);
+        return;
+      }
+
+      debugPrint('Downloading LQ sound ${s.id} (attempt $attempt): $lqUrl');
+      final success = await _streamUrlToFile(s.id, lqUrl, file);
+
+      if (_cancelledIds.contains(s.id)) {
+        _cancelledIds.remove(s.id);
+        return;
+      }
+
+      if (success) {
+        state = {...state, s.id: true};
+        return;
+      }
+
+      if (attempt < 3) {
+        await Future.delayed(const Duration(seconds: 1));
+      }
+    }
+
+    throw Exception('Failed to download LQ preview from Freesound CDN');
+  }
+
+  @override
+  void dispose() {
+    for (final client in _activeClients.values) {
+      client.close();
+    }
+    _activeClients.clear();
+    super.dispose();
   }
 }
 
@@ -103,46 +152,3 @@ final soundsDownloadsStateProvider =
     StateNotifierProvider<SoundsDownloadsState, Map<int, bool>>(
       (ref) => SoundsDownloadsState(),
     );
-
-//REDUNDAND OLD CODE
-
-//download full requireing the Oauth2 authentication which is making the UX bad so i am skipping it.
-
-  // Future<void> _downloadFull(Sound s, String fullPath) async {
-  //   http.Response? fullRes;
-  //   try {
-  //     //final downloadUrl = '${s.downloadLink}?token=$_apiKey';
-  //     final fullRes = await http
-  //         .get(
-  //           Uri.parse(s.downloadLink),
-  //           // headers: {'Authorization': 'Token $_apiKey'},
-  //           headers: {'Authorization': 'Bearer $accessToken'}
-  //         )
-  //         .timeout(Duration(seconds: 10));
-  //     //print('after timeout: $downloadUrl');
-  //     if (fullRes.statusCode != 200) {
-  //       print(
-  //         'suspected here -> Download failed with status code: ${fullRes.statusCode}',
-  //       );
-  //       throw TimeoutException('Request timed out');
-  //     }
-  //   } on TimeoutException {
-  //     try {
-  //       final res = await _retryDownload(s.downloadLink);
-  //       if (res != null) {
-  //         fullRes = res;
-  //       }
-  //     } catch (e) {
-  //       throw Exception(e); //propogating to caller
-  //     }
-  //   }
-  //   if (fullRes != null && fullRes.statusCode == 200) {
-  //     print('enter for saving');
-  //     final file = File(fullPath);
-  //     print('enter for saving2');
-  //     await file.writeAsBytes(fullRes.bodyBytes);
-  //     print('enter for saving3');
-  //     state = {...state, s.name: true};
-  //     s.localFullPath = fullPath;
-  //   }
-  // }

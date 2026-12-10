@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 class Sound {
@@ -18,33 +18,52 @@ class Sound {
     required this.localPreviewPath,
   });
 
-  // Factory constructor to create a Sound instance from JSON
+  // Factory constructor to restore a Sound instance from saved local JSON
   factory Sound.fromJson(Map<String, dynamic> json) {
+    final previews = json['previews'] as Map<String, dynamic>?;
+    final String url =
+        (previews?['preview-lq-mp3'] ?? previews?['preview-hq-mp3'] ?? '')
+            as String;
+    final String savedPreviewPath = (json['localPreviewPath'] as String?) ?? '';
+    final String savedFullPath =
+        (json['localFullPath'] as String?) ?? savedPreviewPath;
+
     return Sound(
       id: json['id'] as int,
       name: json['name'] as String,
-      //the preview url is nest inside 'previews' object
-      previewUrl: json['previews']['preview-hq-mp3'] as String,
-      downloadLink: json['download'] as String,
-      localPreviewPath: '',
-      localFullPath: '',
+      previewUrl: url,
+      downloadLink: (json['download'] as String?) ?? '',
+      localPreviewPath: savedPreviewPath,
+      localFullPath: savedFullPath,
     );
   }
 
-  // async wala
+  // Parses Freesound API response and assigns a unique local file path
   static Future<Sound?> fromJsonWithPaths(Map<String, dynamic> json) async {
     try {
+      final int id = json['id'] as int;
+      final String rawName = (json['name'] as String).trim();
+      final int dotIndex = rawName.lastIndexOf('.');
+      final String name = dotIndex > 0
+          ? rawName.substring(0, dotIndex).trim()
+          : rawName;
+
+      final String? previewUrl = json['previews']?['preview-lq-mp3'] as String?;
+
+      if (previewUrl == null || previewUrl.isEmpty) return null;
+
       final dir = await getApplicationDocumentsDirectory();
-      final String safeName = json['name']
+      final String safeName = name
           .replaceAll(RegExp(r'[^\w\s-]'), '')
-          .replaceAll(' ', '_');
-      final previewPath = '${dir.path}/$safeName.mp3';
+          .trim()
+          .replaceAll(RegExp(r'\s+'), '_');
+      final String previewPath = '${dir.path}/${id}_$safeName.mp3';
 
       return Sound(
-        id: json['id'] as int,
-        name: json['name'] as String,
-        previewUrl: json['previews']['preview-hq-mp3'] as String,
-        downloadLink: json['download'] as String,
+        id: id,
+        name: name,
+        previewUrl: previewUrl,
+        downloadLink: (json['download'] as String?) ?? '',
         localFullPath: previewPath,
         localPreviewPath: previewPath,
       );
@@ -59,10 +78,7 @@ class Sound {
     return {
       'id': id,
       'name': name,
-      'previews': {
-        //this is to match with the fromJson format
-        'preview-hq-mp3': previewUrl,
-      },
+      'previews': {'preview-lq-mp3': previewUrl},
       'download': downloadLink,
       'localFullPath': localFullPath,
       'localPreviewPath': localPreviewPath,

@@ -2,12 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:om/providers/alert_sound.dart';
-
 import 'package:om/providers/player.dart';
+import 'package:om/providers/session_provider.dart';
 import 'package:om/providers/target_time.dart';
 import 'package:om/providers/timer.dart';
-
-final containerKey = GlobalKey();
 
 class MeditationApp extends ConsumerStatefulWidget {
   const MeditationApp({super.key});
@@ -16,7 +14,13 @@ class MeditationApp extends ConsumerStatefulWidget {
 }
 
 class _MeditationAppState extends ConsumerState<MeditationApp> {
-  Offset position = Offset(0, 0);
+  static const double _dialSize = 151.0;
+  static const Color _offWhiteRing = Color(0xFFF5F2EB);
+  static const Color _activeCyan = Colors.cyanAccent;
+
+  final GlobalKey _containerKey = GlobalKey();
+  Offset position = Offset.zero;
+  bool _hasInitializedPosition = false;
   bool isTimerRunning = false;
   bool targetMatched = false;
 
@@ -28,7 +32,15 @@ class _MeditationAppState extends ConsumerState<MeditationApp> {
           .read(timerProvider.notifier)
           .initializeTimer(ref.read(targetTimeNotifierProvider));
     });
-    //isTimerRunning = true;
+  }
+
+  Offset _getCenterOffset(BoxConstraints constraints) {
+    final double centerX = (constraints.maxWidth - _dialSize) / 2;
+    final double centerY = (constraints.maxHeight - _dialSize) / 2;
+    return Offset(
+      centerX.clamp(0.0, double.infinity),
+      centerY.clamp(0.0, double.infinity),
+    );
   }
 
   @override
@@ -42,119 +54,147 @@ class _MeditationAppState extends ConsumerState<MeditationApp> {
     final runningTimeNotifier = ref.watch(timerProvider.notifier);
 
     ref.listen<int>(timerProvider, (prev, next) {
-      // final target = ref.read(targetNotifierProvider);
-      // final alertSound = ref.read(alertSoundNotifierProvider);
-
-      if (next == 0) {
+      if (next == 0 && !targetMatched) {
         setState(() {
           targetMatched = true;
           isTimerRunning = false;
-        }); //ruk gaya time
+        });
+
+        // Persist completed silent meditation session (offline-first)
+        if (targetTime > 0) {
+          ref
+              .read(sessionProvider.notifier)
+              .recordSession(
+                mode: 'silent',
+                chantCount: 0,
+                durationSeconds: targetTime,
+              );
+        }
+
         if (alertSound != null) {
-          final playerNotifier = ref.read(soundPlayerProvider.notifier);
-          playerNotifier.setPlayer('alert sound');
-          playerNotifier.play(alertSound.localPreviewPath, alertSound.id);
+          final pNotifier = ref.read(soundPlayerProvider.notifier);
+          pNotifier.setPlayer('alert sound');
+          pNotifier.play(alertSound.localPreviewPath, alertSound.id);
         }
         runningTimeNotifier.reset(targetTime);
-
-        //print('$target || $next');
       }
     });
 
-    return Stack(
-      children: [
-        Positioned(
-          left: position.dx,
-          top: position.dy,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              return GestureDetector(
-                // extramly useful bhai, just remember it forever "GestureDetector OP"
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (!_hasInitializedPosition &&
+            constraints.maxWidth > 0 &&
+            constraints.maxHeight > 0) {
+          position = _getCenterOffset(constraints);
+          _hasInitializedPosition = true;
+        }
+
+        final double maxX = (constraints.maxWidth - _dialSize).clamp(
+          0.0,
+          double.infinity,
+        );
+        final double maxY = (constraints.maxHeight - _dialSize).clamp(
+          0.0,
+          double.infinity,
+        );
+
+        return Stack(
+          children: [
+            Positioned(
+              left: position.dx,
+              top: position.dy,
+              child: GestureDetector(
+                onDoubleTap: () {
+                  setState(() {
+                    position = _getCenterOffset(constraints);
+                  });
+                },
                 onPanUpdate: (details) {
                   setState(() {
-                    position += details.delta;
+                    position = Offset(
+                      (position.dx + details.delta.dx).clamp(0.0, maxX),
+                      (position.dy + details.delta.dy).clamp(0.0, maxY),
+                    );
                   });
                 },
                 onTapDown: (TapDownDetails detail) {
-                  final radius = containerKey.currentContext!.size!.width / 2;
-                  // print(
-                  //   'WIDTH DEKH LA ABH FINALLY ON CONSOL SCREEN PAY !!!! $radius',
-                  // );
+                  final boxSize = _containerKey.currentContext?.size;
+                  if (boxSize == null) return;
+
+                  final radius = boxSize.width / 2;
                   final local = detail.localPosition;
                   final center = Offset(radius, radius);
                   final dx = local.dx - center.dx;
                   final dy = local.dy - center.dy;
-                  final boundaryValue =
-                      radius * (0.666666667); //i got this value by 60/90
-                  final levelValue =
-                      radius * (0.111111111); //i got this value by 10/90
+                  final boundaryValue = radius * 0.666666667; // 60/90
+                  final levelValue = radius * 0.111111111; // 10/90
 
-                  if (dx <= -boundaryValue &&
-                      (dy >= -10 && dy <= 10) &&
-                      targetMatched != true) {
-                    //if target matched then dont use these methods
-                    // this extra condition fixed a bug
-                    runningTimeNotifier.reset(targetTime); // Left
-                    setState(
-                      () {
-                        isTimerRunning = false;
-                      },
-                    ); //when reset timer is reset and it is no more activily running
-                  } else if (dx >= boundaryValue &&
-                      (dy >= -levelValue && dy <= levelValue) &&
-                      targetMatched != true) {
-                    if (isTimerRunning) {
-                      runningTimeNotifier.stop();
-                      setState(
-                        () {
-                          isTimerRunning = false;
-                        },
-                      ); //when stop timer is stopped and it is no more activily running
-                    } else {
-                      runningTimeNotifier.start();
+                  if (!targetMatched) {
+                    if (dx <= -boundaryValue && (dy >= -10 && dy <= 10)) {
+                      // Save partial session if user meditated >= 10s before resetting
+                      final elapsed = targetTime - runningTime;
+                      if (isTimerRunning && elapsed >= 10) {
+                        ref
+                            .read(sessionProvider.notifier)
+                            .recordSession(
+                              mode: 'silent',
+                              chantCount: 0,
+                              durationSeconds: elapsed,
+                            );
+                      }
+
+                      runningTimeNotifier.reset(targetTime); // Left
                       setState(() {
-                        isTimerRunning = true;
+                        isTimerRunning = false;
                       });
-                    } // Right
-                  } else if (dy >= boundaryValue &&
-                      (dx >= -levelValue && dx <= levelValue) &&
-                      targetMatched != true) {
-                    //coordinates system on screen is not exactyl similar to cartician system
-                    runningTimeNotifier.decrement(); // Bottom
-                  } else if (dy <= -boundaryValue &&
-                      (dx >= -levelValue && dx <= levelValue) &&
-                      targetMatched != true) {
-                    runningTimeNotifier.increment(); // Top
+                    } else if (dx >= boundaryValue &&
+                        (dy >= -levelValue && dy <= levelValue)) {
+                      if (isTimerRunning) {
+                        runningTimeNotifier.stop();
+                        setState(() {
+                          isTimerRunning = false;
+                        });
+                      } else {
+                        runningTimeNotifier.start();
+                        setState(() {
+                          isTimerRunning = true;
+                        });
+                      } // Right
+                    } else if (dy >= boundaryValue &&
+                        (dx >= -levelValue && dx <= levelValue)) {
+                      runningTimeNotifier.decrement(); // Bottom
+                    } else if (dy <= -boundaryValue &&
+                        (dx >= -levelValue && dx <= levelValue)) {
+                      runningTimeNotifier.increment(); // Top
+                    }
                   }
                 },
-                child: Container(
-                  width: 151,
-                  height: 151,
-                  key: containerKey,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 300),
+                  curve: Curves.easeOut,
+                  width: _dialSize,
+                  height: _dialSize,
+                  key: _containerKey,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     border: Border.all(
-                      color: (targetMatched == true)
-                          ? const Color.fromARGB(255, 255, 176, 28)
-                          : Theme.of(context).colorScheme.inversePrimary,
-                      width: 4,
+                      color: targetMatched ? _activeCyan : _offWhiteRing,
+                      width: targetMatched ? 4.5 : 3.5,
                     ),
                     boxShadow: [
                       BoxShadow(
-                        color: Theme.of(
-                          context,
-                        ).colorScheme.onTertiary.withAlpha(140),
-                        spreadRadius: targetMatched == true
-                            ? 20
-                            : 15, // this makes it glow outside
-                        blurRadius: 20,
+                        color: targetMatched
+                            ? _activeCyan.withAlpha(110)
+                            : _offWhiteRing.withAlpha(80),
+                        spreadRadius: targetMatched ? 20 : 12,
+                        blurRadius: targetMatched ? 24 : 18,
                       ),
                     ],
                   ),
-                  child: (targetMatched == true)
-                      ? ((alertSound == null)
-                            ? (TextButton(
+                  child: targetMatched
+                      ? (alertSound == null
+                            ? TextButton(
                                 onPressed: () {
                                   setState(() {
                                     runningTimeNotifier.reset(targetTime);
@@ -168,7 +208,7 @@ class _MeditationAppState extends ConsumerState<MeditationApp> {
                                   textAlign: TextAlign.center,
                                   style: Theme.of(context).textTheme.bodyLarge,
                                 ),
-                              ))
+                              )
                             : Opacity(
                                 opacity: 0.8,
                                 child: IconButton(
@@ -180,23 +220,25 @@ class _MeditationAppState extends ConsumerState<MeditationApp> {
                                       isTimerRunning = false;
                                     });
                                   },
-                                  icon: Icon(Icons.stop_rounded, size: 84),
+                                  icon: const Icon(
+                                    Icons.stop_rounded,
+                                    size: 84,
+                                  ),
                                 ),
                               ))
                       : Column(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            CountDisplayIcon(icon: Icons.add),
+                            const CountDisplayIcon(icon: Icons.add),
                             Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
-                                CountDisplayIcon(icon: Icons.restore),
+                                const CountDisplayIcon(icon: Icons.restore),
                                 Text(
                                   isTimerRunning
                                       ? '${(runningTime ~/ 60).toString().padLeft(2, '0')}:${((runningTime > targetTime ? 0 : runningTime) % 60).toString().padLeft(2, '0')}'
                                       : 'Start now',
                                   textAlign: TextAlign.center,
-
                                   style:
                                       (isTimerRunning
                                               ? Theme.of(
@@ -206,10 +248,7 @@ class _MeditationAppState extends ConsumerState<MeditationApp> {
                                                   context,
                                                 ).textTheme.titleMedium)!
                                           .copyWith(
-                                            color: Theme.of(context)
-                                                .colorScheme
-                                                .onTertiary
-                                                .withAlpha(225),
+                                            color: _offWhiteRing.withAlpha(235),
                                             fontWeight: FontWeight.bold,
                                           ),
                                 ),
@@ -220,15 +259,15 @@ class _MeditationAppState extends ConsumerState<MeditationApp> {
                                 ),
                               ],
                             ),
-                            CountDisplayIcon(icon: Icons.remove),
+                            const CountDisplayIcon(icon: Icons.remove),
                           ],
                         ),
                 ),
-              );
-            },
-          ),
-        ),
-      ],
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }
@@ -238,6 +277,6 @@ class CountDisplayIcon extends StatelessWidget {
   final IconData icon;
   @override
   Widget build(BuildContext context) {
-    return Icon(size: 27, color: const Color.fromARGB(255, 255, 175, 69), icon);
+    return Icon(size: 27, color: Colors.cyanAccent, icon);
   }
 }

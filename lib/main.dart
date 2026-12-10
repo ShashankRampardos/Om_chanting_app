@@ -2,11 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:jwt_decoder/jwt_decoder.dart';
 
 import 'package:om/screens/auth/login.dart';
 import 'package:om/screens/tabs.dart';
-
-import 'package:jwt_decoder/jwt_decoder.dart';
 
 final theme = ThemeData(
   useMaterial3: true,
@@ -17,10 +16,20 @@ final theme = ThemeData(
   textTheme: GoogleFonts.latoTextTheme(),
 );
 
-void main() {
-  debugPrint('debugPrint');
+final appResetNotifier = ValueNotifier<int>(0);
 
-  runApp(const ProviderScope(child: MyApp()));
+void main() {
+  runApp(
+    ValueListenableBuilder<int>(
+      valueListenable: appResetNotifier,
+      builder: (context, resetCount, _) {
+        return ProviderScope(
+          key: ValueKey(resetCount), // Key badalte hi poori RAM fresh!
+          child: const MyApp(),
+        );
+      },
+    ),
+  );
 }
 
 class MyApp extends StatelessWidget {
@@ -31,6 +40,51 @@ class MyApp extends StatelessWidget {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: theme,
+      builder: (context, child) {
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            // Render natively full-screen on mobile-sized viewports
+            if (constraints.maxWidth <= 480) {
+              return child!;
+            }
+
+            // Maintain a mobile aspect ratio (~1:2.15) on tablet/desktop browsers
+            final double maxHeight = constraints.maxHeight * 0.94;
+            final double mobileWidth = (maxHeight / 2.15).clamp(360.0, 430.0);
+
+            return Container(
+              color: const Color(
+                0xFF07090D,
+              ), // Outer backdrop slightly darker than canvas
+              alignment: Alignment.center,
+              child: Container(
+                width: mobileWidth,
+                height: maxHeight,
+                clipBehavior: Clip.antiAlias,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0D1117),
+                  borderRadius: BorderRadius.circular(28),
+                  border: Border.all(color: Colors.white12, width: 1.5),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.65),
+                      blurRadius: 32,
+                      spreadRadius: 4,
+                    ),
+                  ],
+                ),
+                child: MediaQuery(
+                  // Propagate constrained mobile dimensions to descendant widgets
+                  data: MediaQuery.of(
+                    context,
+                  ).copyWith(size: Size(mobileWidth, maxHeight)),
+                  child: child!,
+                ),
+              ),
+            );
+          },
+        );
+      },
       home: const CheckAuthScreen(),
     );
   }
@@ -55,40 +109,32 @@ class _CheckAuthScreenState extends State<CheckAuthScreen> {
   Future<void> checkLogin() async {
     String? token = await storage.read(key: "jwt_token");
 
-    print("TOKEN: $token");
-
     await Future.delayed(const Duration(seconds: 1));
 
     if (!mounted) return;
 
-    /// NO TOKEN
-    if (token == null) {
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(builder: (context) => const LoginScreen()),
-      );
-
-      return;
+    bool isExpired = true;
+    if (token != null && token.isNotEmpty) {
+      try {
+        isExpired = JwtDecoder.isExpired(token);
+      } catch (_) {
+        isExpired = true;
+      }
     }
 
-    /// CHECK JWT EXPIRY
-    bool isExpired = JwtDecoder.isExpired(token);
-
-    print("TOKEN EXPIRED: $isExpired");
-
-    /// TOKEN EXPIRED
     if (isExpired) {
-      await storage.delete(key: "jwt_token");
+      if (token != null) {
+        await storage.delete(key: "jwt_token");
+      }
 
+      if (!mounted) return;
       Navigator.pushReplacement(
         context,
         MaterialPageRoute(builder: (context) => const LoginScreen()),
       );
-
       return;
     }
 
-    /// TOKEN VALID
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(builder: (context) => const TabsScreen()),
