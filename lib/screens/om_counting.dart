@@ -1,14 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:om/core/om_detection_controller.dart';
 import 'package:om/models/omDetectionState.dart';
 import 'package:om/providers/alert_sound.dart';
 import 'package:om/providers/omDetectionController.dart';
-import 'package:om/providers/om_controller.dart';
 import 'package:om/providers/player.dart';
+import 'package:om/providers/session_provider.dart';
 import 'package:om/providers/target.dart';
-
-final containerKey = GlobalKey();
 
 class OmApp extends ConsumerStatefulWidget {
   const OmApp({super.key});
@@ -17,208 +14,267 @@ class OmApp extends ConsumerStatefulWidget {
 }
 
 class _OmAppState extends ConsumerState<OmApp> {
-  Offset position = Offset(0, 0);
-  //bool isControllerActive = false;
+  static const double _dialSize = 151.0;
+  static const Color _offWhiteRing = Color(0xFFF5F2EB);
+  static const Color _activeGold = Color.fromARGB(255, 255, 176, 28);
+
+  final GlobalKey _containerKey = GlobalKey();
+  Offset position = Offset.zero;
+  bool _hasInitializedPosition = false;
+  bool targetMatched = false;
+  DateTime? _sessionStartTime;
 
   @override
   void initState() {
     super.initState();
 
     final omCtrl = ref.read(omDetectionControllerProvider.notifier);
-    // async ka safe call
     Future.microtask(() async {
-      await omCtrl.start(); // ye async call
-      if (!mounted) return; // widget disposed na ho gaya ho
-      setState(() {}); // rebuild if UI update chahiye
+      await omCtrl.start();
+      _sessionStartTime = DateTime.now();
+      if (!mounted) return;
+      setState(() {});
     });
-    //isControllerActive = true;
-
-    // ref.onDispose(() {
-    //   ref.read(omDetectionControllerProvider.notifier).stop();
-    // });
   }
 
-  @override
-  void dispose() {
-    //ref.read(omDetectionControllerProvider.notifier).stop();
-    super.dispose();
+  void _saveCurrentChantingSession(int count) {
+    if (count <= 0) return;
+
+    final int elapsedSeconds = _sessionStartTime != null
+        ? DateTime.now().difference(_sessionStartTime!).inSeconds
+        : count * 5;
+
+    ref
+        .read(sessionProvider.notifier)
+        .recordSession(
+          mode: 'chanting',
+          chantCount: count,
+          durationSeconds: elapsedSeconds > 0 ? elapsedSeconds : count * 5,
+        );
+
+    _sessionStartTime = DateTime.now();
   }
 
-  bool targetMatched = false;
+  Offset _getCenterOffset(BoxConstraints constraints) {
+    final double centerX = (constraints.maxWidth - _dialSize) / 2;
+    final double centerY = (constraints.maxHeight - _dialSize) / 2;
+    return Offset(
+      centerX.clamp(0.0, double.infinity),
+      centerY.clamp(0.0, double.infinity),
+    );
+  }
+
   @override
   Widget build(BuildContext ctx) {
-    final alertSound = ref.read(alertSoundNotifierProvider);
+    final alertSound = ref.watch(alertSoundNotifierProvider);
     final playerNotifier = ref.read(soundPlayerProvider.notifier);
 
-    final omCtrl = ref.watch(omDetectionControllerProvider.notifier);
+    final omCtrl = ref.read(omDetectionControllerProvider.notifier);
     final omState = ref.watch(omDetectionControllerProvider);
 
     ref.listen<OmDetectionState>(omDetectionControllerProvider, (prev, next) {
       final target = ref.read(targetNotifierProvider);
-      final alertSound = ref.read(alertSoundNotifierProvider);
+      final currentAlertSound = ref.read(alertSoundNotifierProvider);
 
-      if (next.omCount == target) {
+      if (target > 0 && next.omCount >= target && !targetMatched) {
+        // 1. Lock immediately so listener cannot re-trigger
         targetMatched = true;
-        if (alertSound != null) {
-          final playerNotifier = ref.read(soundPlayerProvider.notifier);
-          playerNotifier.setPlayer('alert sound');
-          playerNotifier.play(alertSound.localPreviewPath, alertSound.id);
-        }
-        omCtrl.resetCount();
-        omCtrl.stop();
+        final int completedChants = next.omCount;
+        setState(() {});
+
+        // 2. Save session, stop mic/detection cleanly, and play alert sound
+        Future.microtask(() async {
+          _saveCurrentChantingSession(completedChants);
+          omCtrl.stop();
+          omCtrl.resetCount();
+
+          if (currentAlertSound != null && mounted) {
+            final pNotifier = ref.read(soundPlayerProvider.notifier);
+            pNotifier.setPlayer('alert sound');
+            await pNotifier.play(
+              currentAlertSound.localPreviewPath,
+              currentAlertSound.id,
+            );
+          }
+        });
       }
     });
 
-    return Stack(
-      children: [
-        Positioned(
-          left: position.dx,
-          top: position.dy,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              return GestureDetector(
-                // extramly useful bhai, just remember it forever "GestureDetector OP"
+    final bool isGlowing = omState.isDetected || targetMatched;
+
+    // Cache inner child so ValueListenableBuilder never rebuilds text or icons
+    final Widget innerDialContent = targetMatched
+        ? (alertSound == null
+              ? TextButton(
+                  onPressed: () {
+                    setState(() {
+                      targetMatched = false;
+                      _sessionStartTime = DateTime.now();
+                    });
+                    omCtrl.start();
+                  },
+                  child: Text(
+                    'Tap here to restart (no sound selected to play)',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.bodyLarge,
+                  ),
+                )
+              : Opacity(
+                  opacity: 0.8,
+                  child: IconButton(
+                    onPressed: () {
+                      playerNotifier.stop(alertSound.id);
+                      setState(() {
+                        targetMatched = false;
+                        _sessionStartTime = DateTime.now();
+                      });
+                      omCtrl.start();
+                    },
+                    icon: const Icon(Icons.stop_rounded, size: 84),
+                  ),
+                ))
+        : Column(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const CountDisplayIcon(icon: Icons.add),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const CountDisplayIcon(icon: Icons.restore),
+                  Text(
+                    omState.isRecording ? '${omState.omCount}' : 'Mic off',
+                    textAlign: TextAlign.center,
+                    style:
+                        (omState.isRecording
+                                ? Theme.of(context).textTheme.displaySmall
+                                : Theme.of(context).textTheme.headlineSmall)!
+                            .copyWith(
+                              color: _offWhiteRing.withAlpha(235),
+                              fontWeight: FontWeight.bold,
+                            ),
+                  ),
+                  CountDisplayIcon(
+                    icon: omState.isStreamActive
+                        ? Icons.pause
+                        : Icons.play_arrow,
+                  ),
+                ],
+              ),
+              const CountDisplayIcon(icon: Icons.remove),
+            ],
+          );
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (!_hasInitializedPosition &&
+            constraints.maxWidth > 0 &&
+            constraints.maxHeight > 0) {
+          position = _getCenterOffset(constraints);
+          _hasInitializedPosition = true;
+        }
+
+        final double maxX = (constraints.maxWidth - _dialSize).clamp(
+          0.0,
+          double.infinity,
+        );
+        final double maxY = (constraints.maxHeight - _dialSize).clamp(
+          0.0,
+          double.infinity,
+        );
+
+        return Stack(
+          children: [
+            Positioned(
+              left: position.dx,
+              top: position.dy,
+              child: GestureDetector(
+                onDoubleTap: () {
+                  setState(() {
+                    position = _getCenterOffset(constraints);
+                  });
+                },
                 onPanUpdate: (details) {
                   setState(() {
-                    position += details.delta;
+                    position = Offset(
+                      (position.dx + details.delta.dx).clamp(0.0, maxX),
+                      (position.dy + details.delta.dy).clamp(0.0, maxY),
+                    );
                   });
                 },
                 onTapDown: (TapDownDetails detail) {
-                  final radius = containerKey.currentContext!.size!.width / 2;
-                  // print(
-                  //   'WIDTH DEKH LA ABH FINALLY ON CONSOL SCREEN PAY !!!! $radius',
-                  // );
+                  final boxSize = _containerKey.currentContext?.size;
+                  if (boxSize == null) return;
+
+                  final radius = boxSize.width / 2;
                   final local = detail.localPosition;
                   final center = Offset(radius, radius);
                   final dx = local.dx - center.dx;
                   final dy = local.dy - center.dy;
-                  final boundaryValue =
-                      radius * (0.666666667); //i got this value by 60/90
-                  final levelValue =
-                      radius * (0.111111111); //i got this value by 10/90
+                  final boundaryValue = radius * 0.666666667; // 60/90
+                  final levelValue = radius * 0.111111111; // 10/90
 
-                  if (dx <= -boundaryValue &&
-                      (dy >= -10 && dy <= 10) &&
-                      targetMatched != true) {
-                    // this extra condition fixed a bug
-                    omCtrl.resetCount(); // Left
-                  } else if (dx >= boundaryValue &&
-                      (dy >= -levelValue && dy <= levelValue) &&
-                      targetMatched != true) {
-                    //isControllerActive
-                    omCtrl.togglePausePlay(); // Right
-                  } else if (dy >= boundaryValue &&
-                      (dx >= -levelValue && dx <= levelValue) &&
-                      targetMatched != true) {
-                    //coordinates system on screen is not exactyl similar to cartician system
-                    omCtrl.decrementCount(); // Bottom
-                  } else if (dy <= -boundaryValue &&
-                      (dx >= -levelValue && dx <= levelValue) &&
-                      targetMatched != true) {
-                    omCtrl.incrementCount(); // Top
+                  if (!targetMatched) {
+                    if (dx <= -boundaryValue && (dy >= -10 && dy <= 10)) {
+                      _saveCurrentChantingSession(omState.omCount);
+                      omCtrl.resetCount(); // Left
+                    } else if (dx >= boundaryValue &&
+                        (dy >= -levelValue && dy <= levelValue)) {
+                      final started = omCtrl.togglePausePlay(); // Right
+                      if (started && omState.omCount == 0) {
+                        _sessionStartTime = DateTime.now();
+                      }
+                    } else if (dy >= boundaryValue &&
+                        (dx >= -levelValue && dx <= levelValue)) {
+                      omCtrl.decrementCount(); // Bottom
+                    } else if (dy <= -boundaryValue &&
+                        (dx >= -levelValue && dx <= levelValue)) {
+                      if (omState.omCount == 0) {
+                        _sessionStartTime = DateTime.now();
+                      }
+                      omCtrl.incrementCount(); // Top
+                    }
                   }
                 },
-                child: Container(
-                  width: 151,
-                  height: 151,
-                  key: containerKey,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: (omState.isDetected || targetMatched == true)
-                          ? const Color.fromARGB(255, 255, 176, 28)
-                          : Theme.of(context).colorScheme.inversePrimary,
-                      width: 4,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Theme.of(
-                          context,
-                        ).colorScheme.onTertiary.withAlpha(140),
-                        spreadRadius:
-                            omState.isDetected || targetMatched == true
-                            ? 20
-                            : 15, // this makes it glow outside
-                        blurRadius: 20,
-                      ),
-                    ],
-                  ),
-                  child: (targetMatched == true)
-                      ? ((alertSound == null)
-                            ? (TextButton(
-                                onPressed: () {
-                                  omCtrl.start();
-                                  targetMatched = false;
-                                },
-                                child: Text(
-                                  'Tap here to restart (no sound selected to play)',
-                                  textAlign: TextAlign.center,
-                                  style: Theme.of(context).textTheme.bodyLarge,
-                                ),
-                              ))
-                            : Opacity(
-                                opacity: 0.8,
-                                child: IconButton(
-                                  onPressed: () {
-                                    omCtrl.start();
-                                    //controller.resetCount();
+                child: ValueListenableBuilder<double>(
+                  valueListenable: omCtrl.glowIntensity,
+                  builder: (context, intensity, child) {
+                    final double pulse = targetMatched ? 1.0 : intensity;
 
-                                    playerNotifier.stop(alertSound.id);
-
-                                    //playerNotifier.setPlayer('background sound');
-                                    //playerNotifier.play();background again continue
-                                    targetMatched = false;
-                                  },
-                                  icon: Icon(Icons.stop_rounded, size: 84),
-                                ),
-                              ))
-                      : Column(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            CountDisplayIcon(icon: Icons.add),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                CountDisplayIcon(icon: Icons.restore),
-                                Text(
-                                  omState.isRecording
-                                      ? '${omState.omCount}'
-                                      : 'Mic off',
-                                  textAlign: TextAlign.center,
-
-                                  style:
-                                      (omState.isRecording
-                                              ? Theme.of(
-                                                  context,
-                                                ).textTheme.displaySmall
-                                              : Theme.of(
-                                                  context,
-                                                ).textTheme.headlineSmall)!
-                                          .copyWith(
-                                            color: Theme.of(context)
-                                                .colorScheme
-                                                .onTertiary
-                                                .withAlpha(225),
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                ),
-                                CountDisplayIcon(
-                                  icon: omState.isStreamActive
-                                      ? Icons.pause
-                                      : Icons.play_arrow,
-                                ),
-                              ],
-                            ),
-                            CountDisplayIcon(icon: Icons.remove),
-                          ],
+                    return AnimatedContainer(
+                      duration: const Duration(milliseconds: 90),
+                      curve: Curves.easeOut,
+                      width: _dialSize,
+                      height: _dialSize,
+                      key: _containerKey,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: isGlowing ? _activeGold : _offWhiteRing,
+                          width: isGlowing ? 3.5 + (pulse * 2.5) : 3.5,
                         ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: isGlowing
+                                ? _activeGold.withAlpha(
+                                    80 + (pulse * 95).round(),
+                                  )
+                                : _offWhiteRing.withAlpha(80),
+                            spreadRadius: isGlowing ? 12 + (pulse * 18) : 12,
+                            blurRadius: isGlowing ? 18 + (pulse * 22) : 18,
+                          ),
+                        ],
+                      ),
+                      child: child,
+                    );
+                  },
+                  child: innerDialContent,
                 ),
-              );
-            },
-          ),
-        ),
-      ],
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }
@@ -231,5 +287,3 @@ class CountDisplayIcon extends StatelessWidget {
     return Icon(size: 27, color: const Color.fromARGB(255, 255, 175, 69), icon);
   }
 }
-
-//those 4 icons in the circle are not buttons they are just ordinary icons and they are not tappable, on the are where the icons are placed, function firing is setted by coordinate geometry

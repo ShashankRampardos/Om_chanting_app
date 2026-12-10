@@ -1,23 +1,61 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:om/models/sound.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class SoundPlayerState extends StateNotifier<Map<int, bool>> {
-  SoundPlayerState() : super({}); // null = no file playing
-  final alertPlayer = AudioPlayer();
-  final backgroundPlayer = AudioPlayer();
+  SoundPlayerState() : super({}) {
+    _listenToCompletion(alertPlayer);
+    _listenToCompletion(backgroundPlayer);
+    _initLoopModes();
+    _loadSavedVolumes();
+  }
+
+  final AudioPlayer alertPlayer = AudioPlayer();
+  final AudioPlayer backgroundPlayer = AudioPlayer();
+
   String? playerInfo;
   AudioPlayer? player;
+  int? _activeSoundId;
+  StreamSubscription<PlayerState>? _alertSub;
+  StreamSubscription<PlayerState>? _bgSub;
 
-  bool isPlaying() {
-    if (player != null) {
-      return player!.playing;
+  Future<void> _initLoopModes() async {
+    await alertPlayer.setLoopMode(LoopMode.off);
+    await backgroundPlayer.setLoopMode(LoopMode.one);
+  }
+
+  Future<void> _loadSavedVolumes() async {
+    final prefs = await SharedPreferences.getInstance();
+    final alertVol = prefs.getDouble('alert_volume_level') ?? 0.5;
+    final bgVol = prefs.getDouble('background_volume_level') ?? 0.5;
+    await alertPlayer.setVolume(alertVol * alertVol);
+    await backgroundPlayer.setVolume(bgVol * bgVol);
+  }
+
+  /// Automatically resets the play button icon when a non-looping audio track finishes
+  void _listenToCompletion(AudioPlayer targetPlayer) {
+    final sub = targetPlayer.playerStateStream.listen((playerState) {
+      if (playerState.processingState == ProcessingState.completed) {
+        if (_activeSoundId != null) {
+          state = {...state, _activeSoundId!: false};
+          _activeSoundId = null;
+        }
+      }
+    });
+
+    if (targetPlayer == alertPlayer) {
+      _alertSub = sub;
     } else {
-      return false;
+      _bgSub = sub;
     }
   }
+
+  bool isPlaying() => player?.playing ?? false;
 
   void initSounds(List<Sound> sounds) {
     final currentMap = {...state};
@@ -28,94 +66,78 @@ class SoundPlayerState extends StateNotifier<Map<int, bool>> {
   }
 
   void setPlayer(String? mode) {
-    if (mode == null) {
+    if (mode == null || mode == 'alert sound') {
       player = alertPlayer;
-      playerInfo = 'alert player';
-    } else if (mode == 'alert sound') {
-      player = alertPlayer;
-      playerInfo = 'alert sound';
+      playerInfo = mode ?? 'alert player';
     } else if (mode == 'background sound') {
       player = backgroundPlayer;
       playerInfo = 'background sound';
     }
   }
 
-  String getPlayerInfo() {
-    return playerInfo ?? 'no player';
-  }
+  String getPlayerInfo() => playerInfo ?? 'no player';
 
   void setPlayerInfo(String info) {
     playerInfo = info;
   }
 
   void setVolume(double volume) {
-    player!.setVolume(volume);
+    player?.setVolume(volume);
   }
 
   Future<void> play(String filePath, int soundId) async {
+    player ??= alertPlayer;
+
     try {
-      if (player!.playing) {
-        //stopping a sound if another sound is already playing
-        await player!.stop();
-        int activeId = 0;
-        for (final entry in state.entries) {
-          if (entry.value) {
-            activeId = entry.key;
-            break;
-          }
-        }
-        state = {
-          ...state,
-          activeId: false,
-        }; // mark previoius playing sound as stopped, i wanna play one sound at a time only
+      // Stop any currently playing sound on this channel first
+      await stop(null);
+
+      final file = File(filePath);
+      if (!await file.exists()) {
+        debugPrint('File does not exist at path: $filePath');
+        return;
       }
-      if (await File(filePath).exists()) {
-        print('file path before setFilePath:$filePath');
-        await player!.setFilePath(filePath);
-        state = {...state, soundId: true}; // mark this sound as playing
-        print('file path before playing:$filePath');
-        await player!.play();
-        state = {...state, soundId: false}; // mark this sound as not playing
-        print('file path after playing:$filePath');
-      } else {
-        print('file does not exist at path: $filePath');
-      }
+
+      await player!.setLoopMode(
+        player == backgroundPlayer ? LoopMode.one : LoopMode.off,
+      );
+      await player!.setFilePath(filePath);
+      _activeSoundId = soundId;
+      state = {...state, soundId: true};
+
+      unawaited(player!.play());
     } catch (e, st) {
-      print('error playing: $e');
-      print('stackTrace: $st');
+      debugPrint('Error playing sound: $e\n$st');
+      _activeSoundId = null;
+      state = {...state, soundId: false};
     }
   }
 
   Future<void> stop(int? soundId) async {
-    //if we got null in the argument then we will just stop a sound that is playing or do nothing if no sound is playing
-    //kind of method polymorphysm
+    final targetPlayer = player ?? alertPlayer;
+    final int? idToReset = soundId ?? _activeSoundId;
+
     try {
-      if (soundId == null) {
-        if (player!.playing) {
-          //stopping a sound if a sound is playing
-          await player!.stop();
-          int activeId = 0;
-          for (final entry in state.entries) {
-            if (entry.value) {
-              activeId = entry.key;
-              break;
-            }
-          }
-          state = {
-            ...state,
-            activeId: false,
-          }; // mark previoius playing sound as stopped, i wanna play one sound at a time only
-        }
-      } else {
-        await player!.stop();
-        state = {...state, soundId: false}; // mark this sound as not playing
+      if (targetPlayer.playing) {
+        await targetPlayer.stop();
       }
     } catch (e, st) {
-      print('error stopping sound: $e');
-      print('stackTrace: $st');
+      debugPrint('Error stopping sound: $e\n$st');
     } finally {
-      state = {...state, soundId!: false};
+      _activeSoundId = null;
+      if (idToReset != null && mounted) {
+        state = {...state, idToReset: false};
+      }
     }
+  }
+
+  @override
+  void dispose() {
+    _alertSub?.cancel();
+    _bgSub?.cancel();
+    alertPlayer.dispose();
+    backgroundPlayer.dispose();
+    super.dispose();
   }
 }
 
