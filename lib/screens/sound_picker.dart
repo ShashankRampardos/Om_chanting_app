@@ -2,12 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:om/models/sound.dart';
 import 'package:om/providers/alert_sound.dart';
 import 'package:om/providers/bg_sound.dart';
 import 'package:om/providers/player.dart';
 import 'package:om/providers/sounds_downloads_state.dart';
+import 'package:om/services/auth_services.dart';
 
 class SoundPickerScreen extends ConsumerStatefulWidget {
   const SoundPickerScreen({super.key, required this.title});
@@ -24,8 +26,6 @@ class _SoundPickerScreenState extends ConsumerState<SoundPickerScreen> {
   static const Color _offWhite = Color(0xFFF5F2EB);
   static const Color _chantGold = Color(0xFFFFB01C);
 
-  // TODO: Move this API key to your Go backend proxy when refactoring backend services
-  final String _apiKey = 'pWSR0sapWqgLcZcAkTj1OdCmFjlwdBjJOXMn5c2O';
   final List<Sound> _sounds = [];
   bool _isLoading = true;
   bool _isConnectionLost = false;
@@ -37,58 +37,43 @@ class _SoundPickerScreenState extends ConsumerState<SoundPickerScreen> {
     });
 
     final bool isAlert = widget.title.toLowerCase().contains('alert');
-
-    final String searchQuery = isAlert
-        ? 'bowl,bell,chime,gong'
-        : 'rain,ambient,ocean,river,flute';
-
-    final String filter = isAlert
-        ? 'duration:[1 TO 25]'
-        : 'duration:[60 TO 280]';
-
-    Uri buildUri(String query) =>
-        Uri.https('freesound.org', '/apiv2/search/text/', {
-          'query': query,
-          'filter': filter,
-          'fields': 'id,name,previews,download',
-          'sort': 'downloads_desc',
-          'page_size': '50',
-        });
+    final String category = isAlert ? 'alert' : 'background';
 
     try {
-      var response = await http
+      const storage = FlutterSecureStorage();
+      final token = await storage.read(key: 'jwt_token');
+
+      if (token == null || token.isEmpty) {
+        throw Exception('Missing authentication token');
+      }
+
+      final uri = Uri.parse(
+        '${AuthService.baseUrl}/sounds',
+      ).replace(queryParameters: {'category': category});
+
+      final response = await http
           .get(
-            buildUri(searchQuery),
-            headers: {'Authorization': 'Token $_apiKey'},
+            uri,
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Content-Type': 'application/json',
+            },
           )
           .timeout(
-            const Duration(seconds: 10),
+            const Duration(seconds: 15),
             onTimeout: () => throw TimeoutException('Request timed out'),
           );
 
       if (response.statusCode != 200) {
-        throw Exception('Freesound API error: ${response.statusCode}');
+        throw Exception('Backend sounds API error: ${response.statusCode}');
       }
 
-      Map<String, dynamic> jsonData = json.decode(response.body);
-      List<dynamic> results = jsonData['results'] ?? [];
+      final Map<String, dynamic> jsonData = json.decode(response.body);
+      final List<dynamic> results = jsonData['results'] ?? [];
 
-      // Fallback to a single-keyword query if combined query returns 0 items
-      if (results.isEmpty && !isAlert) {
-        response = await http
-            .get(
-              buildUri('ambient'),
-              headers: {'Authorization': 'Token $_apiKey'},
-            )
-            .timeout(const Duration(seconds: 10));
-
-        if (response.statusCode == 200) {
-          jsonData = json.decode(response.body);
-          results = jsonData['results'] ?? [];
-        }
-      }
-
-      debugPrint('Freesound (${widget.title}) fetched ${results.length} items');
+      debugPrint(
+        'Sounds (${widget.title}) fetched ${results.length} items from ${jsonData['source']}',
+      );
 
       final List<Sound> fetchedSounds = [];
       for (final item in results) {
@@ -100,7 +85,6 @@ class _SoundPickerScreenState extends ConsumerState<SoundPickerScreen> {
 
       if (!mounted) return;
 
-      // Register sounds in providers BEFORE rebuilding UI (and check existing files on disk)
       await ref
           .read(soundsDownloadsStateProvider.notifier)
           .initSounds(fetchedSounds);
@@ -329,7 +313,6 @@ class _SoundCardState extends ConsumerState<SoundCard> {
           ),
           child: Row(
             children: [
-              // Leading status icon
               Container(
                 width: 36,
                 height: 36,
@@ -353,8 +336,6 @@ class _SoundCardState extends ConsumerState<SoundCard> {
                 ),
               ),
               const SizedBox(width: 12),
-
-              // Sound Name & Status Subtitle
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -389,8 +370,6 @@ class _SoundCardState extends ConsumerState<SoundCard> {
                 ),
               ),
               const SizedBox(width: 8),
-
-              // Action Button (Download / Cancel / Play-Stop)
               _isDownloading
                   ? IconButton(
                       tooltip: 'Cancel download',
